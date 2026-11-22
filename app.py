@@ -417,7 +417,7 @@ def init_db():
             "drawdown_profile": "Automatic", "s_curve_steepness": 5.0,
             "estab_fee_pct": 2.0, "line_fee_pct": 0.5,
             "admin_fee_monthly": 0.0, "discharge_fee": 0.0,
-            "risk_review_fee": 0.0, "legal_fee": 0.0,
+            "legal_fee": 0.0,
             "other_upfront_fees": 0.0, "restructure_fee": 0.0,
             "pv_growth_annual": 3.0, "covenant_lvr": 75.0,
             "default_investor_target_irr": 8.0,
@@ -692,7 +692,7 @@ def effective_drawdown_plan(edited_plan, investor_names, actual_calls, loan_rank
         result[key] = {"gross_draw": gross, "status": status,
             "allocation_source": source, "allocations": allocations}
         summary = {"Drawdown Date": draw_date, "Status": status, "Allocation Source": source,
-            "Gross Drawdown": gross, "Upfront Costs Funded": upfront,
+            "Gross Drawdown": gross, "Settlement Fees Funded": upfront,
             "Investor Funding Required": investor_funding_required}
         for name in investor_names:
             summary[name] = allocations.get(name, 0.0)
@@ -712,16 +712,17 @@ def compute_fees(params):
     line_rate = float(params.get("line_fee_pct", 0.5)) / 100.0 if is_construction else 0.0
     admin_monthly = float(params.get("admin_fee_monthly", 500))
     legal = float(params.get("legal_fee", 3500))
-    risk = float(params.get("risk_review_fee", 2500))
     other_upfront = float(params.get("other_upfront_fees", 0))
+    upfront_costs_total = legal + other_upfront
     discharge = float(params.get("discharge_fee", 1500))
     restructure = float(params.get("restructure_fee", 0))
     return {
         "establishment": establishment,
         "legal_fee": legal,
-        "risk_review": risk,
         "other_upfront": other_upfront,
-        "upfront_total": establishment + legal + risk + other_upfront,
+        "upfront_costs_total": upfront_costs_total,
+        # Funding bundle remains unchanged; accounting keeps establishment revenue separate from costs.
+        "upfront_total": establishment + upfront_costs_total,
         "line_fee_rate": line_rate,
         "line_fee_estimate": facility_amount * line_rate * (construction_months / 12.0),
         "admin_monthly": admin_monthly,
@@ -729,6 +730,22 @@ def compute_fees(params):
         "discharge": discharge,
         "restructure": restructure,
     }
+
+
+def risk_review_fee_for_payment(params, payment_date):
+    """Monthly risk-review fee: original facility × monthly rate, on inclusive payment dates."""
+    if not bool(params.get("risk_review_enabled", False)):
+        return 0.0
+    start = parse_date(params.get("risk_review_start_date"))
+    end = parse_date(params.get("risk_review_end_date"))
+    payment_date = parse_date(payment_date)
+    if start is None or end is None or payment_date is None or end < start:
+        return 0.0
+    if not start <= payment_date <= end:
+        return 0.0
+    facility_amount = max(0.0, float(params.get("facility_amount", 0.0) or 0.0))
+    monthly_pct = max(0.0, float(params.get("risk_review_monthly_pct", 0.0) or 0.0))
+    return facility_amount * monthly_pct / 100.0
 
 
 def read_drawdown_map(params):
@@ -776,7 +793,7 @@ def build_schedule(params, actuals_map, drawdown_map):
     fees = compute_fees(params)
     raw_interest_treatment = str(params.get("interest_treatment", "Serviced")).strip().lower()
     interest_treatment = "Capitalised" if raw_interest_treatment in ["capitalised", "capitalized"] else "Serviced"
-    # The cap is a peak-outstanding test: borrower draws, funded upfront costs and
+    # The cap is a peak-outstanding test: borrower draws, funded settlement items and
     # capitalised interest count. Admin, line and discharge fees are billed in cash
     # and are not added to principal, so they must not consume outstanding capacity.
     interval_setting = params.get("interest_advance_months", 1)
@@ -794,6 +811,9 @@ def build_schedule(params, actuals_map, drawdown_map):
     cumulative_interest_charged = 0.0
     cumulative_borrower_principal_repaid = 0.0
     cumulative_upfront_fees_repaid = 0.0
+    cumulative_risk_review_fee_charged = 0.0
+    risk_review_fee_balance = 0.0
+    risk_review_interest_pending = 0.0
     cumulative_interest = 0.0
     capitalised_interest_pending = 0.0
     arrears = 0.0
@@ -820,6 +840,10 @@ def build_schedule(params, actuals_map, drawdown_map):
         period_payoff_dates = [parse_date(event.get("receipt_date"), payment_date)
                                for event in period_receipt_events if bool(event.get("is_payoff", False))]
         period_payoff_date = min(period_payoff_dates) if period_payoff_dates else None
+        risk_review_fee = (0.0 if after_payoff or
+            (period_payoff_date is not None and period_payoff_date < payment_date)
+            else risk_review_fee_for_payment(params, payment_date))
+        cumulative_risk_review_fee_charged += risk_review_fee
         plan_item = drawdown_map.get(draw_date.isoformat(), {})
         if isinstance(plan_item, dict):
             planned_draw = max(0.0, float(plan_item.get("gross_draw", plan_item.get("amount", 0.0))))
@@ -845,8 +869,10 @@ def build_schedule(params, actuals_map, drawdown_map):
         opening_balance = balance
         actual_draw_override = bool(actual.get("drawdown_override", False))
         if interest_treatment == "Serviced":
-            # Cash-serviced interest and cash-billed fees do not enlarge peak outstanding.
-            cap_room_before_draw = max(0.0, facility_amount - opening_balance)
+            # Cash-serviced interest and separately assessed risk-review principal do not consume
+            # base facility capacity. The latter is added to the loan balance outside the cap.
+            cap_room_before_draw = max(0.0,
+                facility_amount - max(0.0, opening_balance - risk_review_fee_balance))
         else:
             cap_room_before_draw = max(0.0, facility_amount - cumulative_drawn
                 - cumulative_upfront_funded - cumulative_interest_charged)
@@ -856,12 +882,18 @@ def build_schedule(params, actuals_map, drawdown_map):
         is_first_draw = gross_draw > 0 and not first_draw_done
         if is_first_draw:
             if interest_treatment == "Serviced":
-                upfront_room = max(0.0, facility_amount - opening_balance - gross_draw)
+                upfront_room = max(0.0, facility_amount
+                    - max(0.0, opening_balance - risk_review_fee_balance) - gross_draw)
             else:
                 upfront_room = max(0.0, facility_amount - cumulative_drawn - gross_draw
                     - cumulative_upfront_funded - cumulative_interest_charged)
             upfront_deducted = min(fees["upfront_total"], upfront_room)
             first_draw_done = True
+        # Keep settlement funding mechanics intact, while separately identifying
+        # establishment revenue and the non-establishment costs funded at settlement.
+        establishment_fee_funded = min(fees["establishment"], upfront_deducted)
+        upfront_costs_funded = min(fees["upfront_costs_total"],
+            max(0.0, upfront_deducted - establishment_fee_funded))
         investor_funding = max(0.0, gross_draw + upfront_deducted)
         advance_interest_withheld = 0.0
         net_draw = max(0.0, gross_draw - advance_interest_withheld)
@@ -897,28 +929,44 @@ def build_schedule(params, actuals_map, drawdown_map):
             # Use the period-end capital base before this period's interest is added.
             interest_accrued = balance_after_draw * borrower_rate_for_days(annual_rate, days)
         gross_interest_accrued = max(0.0, float(interest_accrued))
+        risk_review_interest_accrued = (gross_interest_accrued
+            * min(1.0, risk_review_fee_balance / balance_after_draw)
+            if balance_after_draw > 0 and risk_review_fee_balance > 0 else 0.0)
+        base_interest_accrued = max(0.0, gross_interest_accrued - risk_review_interest_accrued)
         interest_cap_shortfall = 0.0
         if interest_treatment == "Capitalised" and not bool(actual.get("payment_actuals_logged", False)):
             available_for_interest = max(0.0, facility_amount - cumulative_drawn
                 - cumulative_upfront_funded - cumulative_interest_charged)
-            interest_accrued = min(interest_accrued, available_for_interest)
-            interest_cap_shortfall = max(0.0, gross_interest_accrued - interest_accrued)
+            base_interest_charged = min(base_interest_accrued, available_for_interest)
+            interest_cap_shortfall = max(0.0, base_interest_accrued - base_interest_charged)
+            # Interest attributable to the separately assessed risk-review balance is
+            # outside the base facility cap, like the fee balance itself.
+            interest_accrued = base_interest_charged + risk_review_interest_accrued
+        else:
+            base_interest_charged = base_interest_accrued
         if after_payoff or interest_treatment == "Capitalised":
             interest_due = 0.0
         else:
             interest_due = interest_accrued
+        risk_review_interest_capitalized = 0.0
         if interest_treatment == "Capitalised":
-            cumulative_interest_charged += interest_accrued
-        if interest_treatment == "Capitalised":
+            # Only base-facility interest consumes capacity. The portion accruing on
+            # risk-review fee principal stays outside the cap with that fee balance.
+            cumulative_interest_charged += base_interest_charged
             capitalised_interest_pending += interest_accrued
+            risk_review_interest_pending += risk_review_interest_accrued
             capitalize_now = ((index + 1) % capitalisation_interval == 0
                 or index == term - 1 or period_payoff_date is not None)
             capitalised_interest = capitalised_interest_pending if capitalize_now else 0.0
             if capitalize_now:
                 capitalised_interest_pending = 0.0
+                risk_review_interest_capitalized = risk_review_interest_pending
+                risk_review_interest_pending = 0.0
         else:
             capitalised_interest = 0.0
-        balance_after_capitalisation = balance_after_draw + capitalised_interest
+        # Risk-review fees are capitalised at the period end. They may take the
+        # borrower balance above the facility limit and begin accruing interest next period.
+        balance_after_capitalisation = balance_after_draw + capitalised_interest + risk_review_fee
         principal_base = balance_after_capitalisation
 
         smm = 1.0 - (1.0 - cpr) ** (days / 365.0) if cpr > 0 else 0.0
@@ -956,6 +1004,10 @@ def build_schedule(params, actuals_map, drawdown_map):
                 servicing_interest_due = partial_accrual
                 interest_accrued = partial_accrual
                 gross_interest_accrued = partial_accrual
+                risk_review_interest_accrued = (gross_interest_accrued
+                    * min(1.0, risk_review_fee_balance / balance_after_draw)
+                    if balance_after_draw > 0 and risk_review_fee_balance > 0 else 0.0)
+                base_interest_charged = max(0.0, gross_interest_accrued - risk_review_interest_accrued)
                 interest_due = servicing_interest_due
             cash_servicing_interest_due = max(0.0, servicing_interest_due - advance_interest_withheld)
             # Charge ACT/365 interest on overdue serviced interest only, stopping at receipts.
@@ -1004,7 +1056,7 @@ def build_schedule(params, actuals_map, drawdown_map):
             cash_upfront_fee_received = 0.0
         else:
             borrower_principal_remaining = max(0.0,
-                cumulative_drawn - cumulative_borrower_principal_repaid)
+                cumulative_drawn + cumulative_risk_review_fee_charged - cumulative_borrower_principal_repaid)
             cash_principal_received = min(contract_principal, borrower_principal_remaining)
             after_principal = max(0.0, contract_principal - cash_principal_received)
             upfront_fee_remaining = max(0.0,
@@ -1016,6 +1068,19 @@ def build_schedule(params, actuals_map, drawdown_map):
             cumulative_upfront_fees_repaid += cash_upfront_fee_received
             cash_fees_received += cash_upfront_fee_received
             cash_interest_received += cash_capitalised_interest_received
+        risk_review_fee_balance_pre_repayment = (risk_review_fee_balance + risk_review_fee
+            + risk_review_interest_capitalized)
+        risk_review_exposure_due = 0.0
+        risk_review_fee_principal_repaid = 0.0
+        if balance_after_capitalisation > 0 and risk_review_fee_balance_pre_repayment > 0:
+            risk_review_exposure_due = min(risk_review_fee_balance_pre_repayment,
+                max(0.0, contract_principal) * risk_review_fee_balance_pre_repayment
+                / balance_after_capitalisation)
+            risk_review_fee_principal_repaid = min(risk_review_fee_balance_pre_repayment,
+                max(0.0, principal_applied) * risk_review_fee_balance_pre_repayment
+                / balance_after_capitalisation)
+        risk_review_fee_balance = max(0.0,
+            risk_review_fee_balance_pre_repayment - risk_review_fee_principal_repaid)
         # Current-period Serviced interest is payable on Payment_Date; no advance is duplicated.
         interest_due_on_payment_date = max(0.0, cash_servicing_interest_due - cash_interest_advance)
         total_due = (arrears_opening + interest_due_on_payment_date + penalty_interest + contract_principal
@@ -1064,6 +1129,8 @@ def build_schedule(params, actuals_map, drawdown_map):
             "Investor_Allocations": investor_allocations,
             "Drawdown_Gross": gross_draw,
             "Upfront_Fees_Deducted": upfront_deducted,
+            "Upfront_Establishment_Funded": establishment_fee_funded,
+            "Upfront_Costs_Funded": upfront_costs_funded,
             "Advance_Interest_Withheld": advance_interest_withheld,
             "Investor_Funding": investor_funding,
             "Drawdown_Net": net_draw,
@@ -1075,6 +1142,11 @@ def build_schedule(params, actuals_map, drawdown_map):
             "Gross_Interest_Accrued": gross_interest_accrued,
             "Interest_Cap_Shortfall": interest_cap_shortfall,
             "Interest_Due": interest_due,
+            "Risk_Review_Fee": risk_review_fee,
+            "Risk_Review_Interest_Accrued": risk_review_interest_accrued,
+            "Risk_Review_Exposure_Due": risk_review_exposure_due,
+            "Risk_Review_Fee_Principal_Repaid": risk_review_fee_principal_repaid,
+            "Risk_Review_Fee_Balance": risk_review_fee_balance,
             "Penalty_Interest": penalty_interest,
             "Line_Fee": line_fee,
             "Admin_Fee": admin_fee,
@@ -1116,7 +1188,7 @@ def build_schedule(params, actuals_map, drawdown_map):
 
 
 def fit_forecast_draw_map_to_final_due_cap(params, actuals_map, drawdown_map):
-    """Scale editable forecast draws until every projected payment is within the facility.
+    """Fit editable forecast draws to the base facility cap, excluding risk-review fee principal.
 
     Actual draw overrides and Investor Ledger rows are not rewritten. Standard and
     Manual forecast rows are scaled proportionally; manual investor allocations are
@@ -1174,8 +1246,12 @@ def fit_forecast_draw_map_to_final_due_cap(params, actuals_map, drawdown_map):
             payment_date = parse_date(due_row.get("Payment_Date"))
             draw_date = parse_date(due_row.get("Drawdown_Date"))
             if payment_date is not None:
-                due_by_date[payment_date] = due_by_date.get(payment_date, 0.0) + max(0.0,
-                    float(due_row.get("Total_Due", 0.0) or 0.0))
+                risk_related_due = float(due_row.get("Risk_Review_Exposure_Due", 0.0) or 0.0)
+                if str(params.get("interest_treatment", "Serviced")).strip().lower() not in {"capitalised", "capitalized"}:
+                    risk_related_due += float(due_row.get("Risk_Review_Interest_Accrued", 0.0) or 0.0)
+                total_due_for_cap = max(0.0,
+                    float(due_row.get("Total_Due", 0.0) or 0.0) - risk_related_due)
+                due_by_date[payment_date] = due_by_date.get(payment_date, 0.0) + total_due_for_cap
             if draw_date is not None:
                 due_by_date[draw_date] = due_by_date.get(draw_date, 0.0) + max(0.0,
                     float(due_row.get("Cash_Interest_Advance", 0.0) or 0.0))
@@ -1224,7 +1300,7 @@ def fit_forecast_draw_map_to_final_due_cap(params, actuals_map, drawdown_map):
 
 
 def max_bullet_draw_for_final_payment_cap(params):
-    """Back-solve the sample bullet draw so its all-in final cash due fits the cap."""
+    """Back-solve the sample bullet draw to the base final-payment cap, excluding risk-review fee principal."""
     cache = st.session_state.get("_final_due_draw_solutions", {})
     cache_key = hashlib.sha1(json.dumps(params, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     if cache_key in cache:
@@ -1715,12 +1791,13 @@ def build_pnl(schedule_df, fees, investor_summary_df, params):
     penalty_interest = float(schedule_df["Penalty_Interest"].sum())
     line_fees = float(schedule_df["Line_Fee"].sum())
     admin_fees = float(schedule_df["Admin_Fee"].sum())
-    total_income = (borrower_interest + penalty_interest + line_fees + admin_fees
-        + fees["establishment"] + fees["legal_fee"] + fees["risk_review"]
+    risk_review_income = float(schedule_df.get("Risk_Review_Fee", pd.Series(dtype=float)).sum())
+    total_income = (borrower_interest + penalty_interest + line_fees + admin_fees + risk_review_income
+        + fees["establishment"] + fees["legal_fee"]
         + fees["other_upfront"] + fees["discharge"] + fees["restructure"])
     investor_expense = float(investor_summary_df["Total_Interest_Earned"].sum()) if len(investor_summary_df) else 0.0
-    upfront_cost_expense = (float(schedule_df["Upfront_Fees_Deducted"].sum())
-        if "Upfront_Fees_Deducted" in schedule_df.columns else float(fees["upfront_total"]))
+    upfront_cost_expense = (float(schedule_df["Upfront_Costs_Funded"].sum())
+        if "Upfront_Costs_Funded" in schedule_df.columns else float(fees["upfront_costs_total"]))
     total_funded = float(investor_summary_df["Total_Funded"].sum()) if len(investor_summary_df) else 0.0
     weighted_cost = 0.0
     if total_funded > 0:
@@ -1730,9 +1807,9 @@ def build_pnl(schedule_df, fees, investor_summary_df, params):
     return {
         "Borrower Interest Income": borrower_interest,
         "Penalty Interest Income": penalty_interest,
-        "Establishment Fee": fees["establishment"],
+        "Establishment Fee Revenue": fees["establishment"],
+        "Risk Review Fee Revenue": risk_review_income,
         "Legal Fee": fees["legal_fee"],
-        "Risk Review Fee": fees["risk_review"],
         "Line Fees": line_fees,
         "Admin Fees": admin_fees,
         "Discharge Fee": fees["discharge"],
@@ -1740,7 +1817,7 @@ def build_pnl(schedule_df, fees, investor_summary_df, params):
         "Restructure Fee": fees["restructure"],
         "Total Income": total_income,
         "Investor Interest Expense": investor_expense,
-        "Upfront Cost Expense": upfront_cost_expense,
+        "Funded Settlement Cost Expense (excl. establishment)": upfront_cost_expense,
         "Net Revenue": total_income - investor_expense - upfront_cost_expense,
         "Borrower Rate (%)": borrower_rate,
         "Weighted Investor Target (%)": weighted_cost,
@@ -1752,7 +1829,8 @@ def build_cashflows(schedule_df, investor_ledger_df, fees, investor_cashflows=No
                     borrower_receipt_allocations_df=None):
     columns = ["Investor_Capital_Called", "Investor_Other_Increase", "Borrower_Interest_Received",
         "Borrower_Principal_Received", "Borrower_Fees_Received", "Total_Inflow",
-        "Net_Disbursed_to_Borrower", "Upfront_Costs_Paid", "Investor_Interest_Paid", "Investor_Principal_Returned",
+        "Net_Disbursed_to_Borrower", "Upfront_Costs_Paid", "Establishment_Fee_Remitted",
+        "Investor_Interest_Paid", "Investor_Principal_Returned",
         "Investor_Other_Decrease", "Total_Outflow", "Net_SPV_Cashflow", "Cumulative_SPV_Cash"]
     events = {}
     borrower_receipt_allocations_df = (borrower_receipt_allocations_df
@@ -1775,8 +1853,13 @@ def build_cashflows(schedule_df, investor_ledger_df, fees, investor_cashflows=No
         payment_date = parse_date(row["Payment_Date"])
         draw_event = bucket(draw_date)
         draw_event["Net_Disbursed_to_Borrower"] += float(row["Drawdown_Net"])
-        if float(row["Upfront_Fees_Deducted"]) > 0:
-            draw_event["Upfront_Costs_Paid"] += float(row["Upfront_Fees_Deducted"])
+        upfront_funded = max(0.0, float(row.get("Upfront_Fees_Deducted", 0.0) or 0.0))
+        establishment_funded = max(0.0, float(row.get("Upfront_Establishment_Funded",
+            min(fees["establishment"], upfront_funded)) or 0.0))
+        settlement_costs_funded = max(0.0, float(row.get("Upfront_Costs_Funded",
+            max(0.0, upfront_funded - establishment_funded)) or 0.0))
+        draw_event["Upfront_Costs_Paid"] += settlement_costs_funded
+        draw_event["Establishment_Fee_Remitted"] += establishment_funded
 
         period_receipts = receipts_by_period.get(payment_date.isoformat(), [])
         actual_fields = [row.get(name) for name in
@@ -1854,7 +1937,7 @@ def build_cashflows(schedule_df, investor_ledger_df, fees, investor_cashflows=No
             + row["Borrower_Interest_Received"] + row["Borrower_Principal_Received"]
             + row["Borrower_Fees_Received"])
         row["Total_Outflow"] = (row["Net_Disbursed_to_Borrower"] + row["Upfront_Costs_Paid"]
-            + row["Investor_Interest_Paid"]
+            + row["Establishment_Fee_Remitted"] + row["Investor_Interest_Paid"]
             + row["Investor_Principal_Returned"] + row["Investor_Other_Decrease"])
         row["Net_SPV_Cashflow"] = row["Total_Inflow"] - row["Total_Outflow"]
         cumulative += row["Net_SPV_Cashflow"]
@@ -2841,7 +2924,7 @@ def page_modeler():
     # ── Setup & terms ──────────────────────────────────────────
     prefix = f"deal_{deal_id}_"
     with tabs[1]:
-        setup_tabs = st.tabs(["Tranche & Dates", "Returns & Allocation", "Fees & Covenants"])
+        setup_tabs = st.tabs(["Tranche & Dates", "Returns & Allocation", "Fees & Covenants", "Risk Review & Default"])
         with setup_tabs[0]:
             st.subheader("Tranche terms and timeline")
             c1, c2, c3 = st.columns(3)
@@ -2851,7 +2934,7 @@ def page_modeler():
             facility_type = c1.selectbox("Facility type", FACILITY_TYPES, key=prefix + "facility_type")
             init_widget_state(prefix + "facility_amount", facility_default)
             facility_amount = c2.number_input("Facility limit", min_value=0.0, max_value=10_000_000_000.0,
-                step=100_000.0, key=prefix + "facility_amount", help="The limit caps peak outstanding and the all-in amount due on any forecast payment date. The maturity cap includes principal, final-period interest and fees; forecast draws are back-solved to fit.")
+                step=100_000.0, key=prefix + "facility_amount", help="The base facility limit caps normal peak outstanding and forecast payments. Risk-review fees assessed later are capitalised separately and may take the balance and final amount due above this limit.")
             init_widget_state(prefix + "property_value", property_default)
             property_value = c3.number_input("Property / security value", min_value=0.0,
                 max_value=10_000_000_000.0, step=100_000.0, key=prefix + "property_value")
@@ -2874,7 +2957,7 @@ def page_modeler():
             init_widget_state(prefix + "interest_treatment", treatment_default)
             interest_treatment = st.selectbox("Interest treatment", ["Serviced", "Capitalised"],
                 key=prefix + "interest_treatment",
-                help="Serviced: interest is paid in cash and does not increase outstanding, but the final payment (including due-date interest and fees) is capped at the facility. Capitalised: interest increases principal; both peak outstanding and the all-in final payment must fit. Earlier cash interest payments may make lifetime receipts exceed the limit.")
+                help="Serviced: interest is paid in cash and does not increase outstanding. Capitalised: interest increases principal. Normal forecast draws, interest and fees are fitted to the facility limit; separately assessed risk-review fees are capitalised outside that limit and may make the ending balance and final payment exceed it.")
 
             stored_advance = existing_params.get("interest_advance_months", 1)
             try:
@@ -3172,18 +3255,15 @@ def page_modeler():
             discharge_fee = f4.number_input("Discharge fee", min_value=0.0, max_value=50_000.0,
                 step=100.0, key=prefix + "discharge_fee")
 
-            f5, f6, f7, f8 = st.columns(4)
-            init_widget_state(prefix + "risk_review_fee", float(existing_params.get("risk_review_fee", 2_500.0)))
-            risk_review_fee = f5.number_input("Risk review fee", min_value=0.0, max_value=50_000.0,
-                step=100.0, key=prefix + "risk_review_fee")
+            f5, f6, f7 = st.columns(3)
             init_widget_state(prefix + "legal_fee", float(existing_params.get("legal_fee", 3_500.0)))
-            legal_fee = f6.number_input("Legal fee", min_value=0.0, max_value=50_000.0,
+            legal_fee = f5.number_input("Legal fee", min_value=0.0, max_value=50_000.0,
                 step=100.0, key=prefix + "legal_fee")
             init_widget_state(prefix + "other_upfront_fees", float(existing_params.get("other_upfront_fees", 0.0)))
-            other_upfront_fees = f7.number_input("Other upfront fees", min_value=0.0, max_value=100_000.0,
+            other_upfront_fees = f6.number_input("Other upfront fees", min_value=0.0, max_value=100_000.0,
                 step=100.0, key=prefix + "other_upfront_fees")
             init_widget_state(prefix + "restructure_fee", float(existing_params.get("restructure_fee", 0.0)))
-            restructure_fee = f8.number_input("Restructure fee", min_value=0.0, max_value=100_000.0,
+            restructure_fee = f7.number_input("Restructure fee", min_value=0.0, max_value=100_000.0,
                 step=100.0, key=prefix + "restructure_fee")
 
             c1, c2, c3 = st.columns(3)
@@ -3195,6 +3275,36 @@ def page_modeler():
                 step=1.0, key=prefix + "covenant_lvr")
             penalty_rate = float(borrower_irr)
             c3.caption(f"Unpaid interest accrues at the borrower rate ({borrower_irr:.2f}% p.a.) and remains separate from principal; fees and principal shortfalls do not compound as arrears.")
+
+        with setup_tabs[3]:
+            st.subheader("Risk review and default")
+            st.caption("Risk review is a borrower fee for a loan-condition breach. It is separate from the default rate and is capitalised into the loan balance.")
+            init_widget_state(prefix + "risk_review_enabled", bool(existing_params.get("risk_review_enabled", False)))
+            risk_review_enabled = st.checkbox("Apply monthly risk review fee", key=prefix + "risk_review_enabled")
+            risk_start_default = parse_date(existing_params.get("risk_review_start_date"), settlement)
+            risk_end_default = parse_date(existing_params.get("risk_review_end_date"), maturity_date)
+            try:
+                risk_rate_default = float(existing_params.get("risk_review_monthly_pct", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                risk_rate_default = 0.0
+            risk_start_key = prefix + "risk_review_start_date"
+            risk_end_key = prefix + "risk_review_end_date"
+            risk_rate_key = prefix + "risk_review_monthly_pct"
+            init_widget_state(risk_start_key, risk_start_default)
+            init_widget_state(risk_end_key, risk_end_default)
+            init_widget_state(risk_rate_key, risk_rate_default)
+            r1, r2, r3 = st.columns(3)
+            risk_review_start_date = r1.date_input("Risk review start date", key=risk_start_key,
+                disabled=not risk_review_enabled)
+            risk_review_end_date = r2.date_input("Risk review end date", key=risk_end_key,
+                disabled=not risk_review_enabled)
+            risk_review_monthly_pct = r3.number_input("Monthly fee (% of facility)", min_value=0.0,
+                max_value=100.0, step=0.1, key=risk_rate_key, disabled=not risk_review_enabled,
+                help="A full monthly charge equal to this percentage of the original facility amount.")
+            if risk_review_end_date < risk_review_start_date:
+                st.warning("End date must be on or after the start date; no risk review fees will be charged until corrected.")
+            st.caption("A full charge is added on each scheduled payment date from the start date through the end date (inclusive); partial months are not prorated. Example: a $10m facility at 1% adds $100,000 to the balance on each eligible payment date. Each charge then forms part of the interest-bearing balance for later periods and may take the loan above the facility limit.")
+            st.info("Default-rate settings will be added separately after the risk review treatment is agreed.")
 
     # Current inputs become the single source of truth for the live model.
     maturity_date = add_months(settlement, int(term_months))
@@ -3217,7 +3327,11 @@ def page_modeler():
         "s_curve_steepness": float(s_curve_steepness), "loan_ranking": loan_ranking,
         "estab_fee_pct": float(estab_fee_pct),
         "line_fee_pct": float(line_fee_pct), "admin_fee_monthly": float(admin_fee_monthly),
-        "discharge_fee": float(discharge_fee), "risk_review_fee": float(risk_review_fee),
+        "discharge_fee": float(discharge_fee),
+        "risk_review_enabled": bool(risk_review_enabled),
+        "risk_review_start_date": risk_review_start_date.isoformat(),
+        "risk_review_end_date": risk_review_end_date.isoformat(),
+        "risk_review_monthly_pct": float(risk_review_monthly_pct),
         "legal_fee": float(legal_fee), "other_upfront_fees": float(other_upfront_fees),
         "restructure_fee": float(restructure_fee), "pv_growth_annual": float(pv_growth_annual),
         "covenant_lvr": float(covenant_lvr), "penalty_rate": float(penalty_rate),
@@ -3316,15 +3430,15 @@ def page_modeler():
         profile_description = (f"Construction S-curve over up to {max(1, int(construction_months))} draw dates."
             if resolved_profile == "S-curve" else
             f"Straight-line over up to {max(1, int(construction_months))} draw dates."
-            if resolved_profile == "Straight-line" else "Single borrower draw at settlement by default; investors also fund actual upfront costs.")
+            if resolved_profile == "Straight-line" else "Single borrower draw at settlement by default; investors fund the establishment fee and other settlement items.")
         standard_text = ("Senior default: 50% BPCFMC / 15% BPCFLC / 35% CBCF."
             if loan_ranking == "Senior" else "Mezz default: 80% BPCFMC / 20% BPCFLC; CBCF is excluded by default.")
-        st.markdown(f'<div class="section-note">{profile_description} {standard_text} Optional investors are included only when attached to this deal. Choose Standard, Investor Ledger or Manual for each row. Manual allocations are editable dollar amounts and should reconcile to borrower draw plus any upfront costs funded at settlement.</div>',
+        st.markdown(f'<div class="section-note">{profile_description} {standard_text} Optional investors are included only when attached to this deal. Choose Standard, Investor Ledger or Manual for each row. Manual allocations are editable dollar amounts and should reconcile to borrower draw plus the establishment fee and other settlement items funded at settlement.</div>',
                     unsafe_allow_html=True)
         if interest_treatment == "Serviced":
-            st.caption("Serviced interest is paid in cash and does not increase outstanding principal, but every forecast payment—including maturity principal, due-date interest and fees—is back-solved to stay within the facility limit. Earlier monthly payments may make lifetime receipts exceed the limit.")
+            st.caption("Serviced interest is paid in cash and does not increase outstanding principal. Forecast draws and normal payments are fitted to the facility limit; separately assessed risk-review fee principal is excluded and may take the loan balance or final due above the limit.")
         else:
-            st.caption("Investor Ledger rows use Capital Call movements recorded in the Investor Portal. Forecast rows default to the Senior/Mezz split. Borrower draw, funded upfront costs and capitalised interest count toward peak outstanding; forecast cash due on each date, including final fees, is also constrained to the facility limit.")
+            st.caption("Investor Ledger rows use Capital Call movements recorded in the Investor Portal. Forecast rows default to the Senior/Mezz split. Borrower draw, the establishment fee and other settlement items funded by investors, plus capitalised interest, count toward the base facility limit; separately assessed risk-review fee principal is outside that cap.")
         if existing_params.get("seed_key") == "demo_bridging_10m_bullet_v1":
             st.caption("Suggested draws are back-solved from current rate, term and fees. Forecast draw edits are automatically resized if needed to keep the all-in payment within the limit; actual and Investor Ledger records are not silently changed.")
         reset_label = ("Reset to cap-fitted suggested schedule" if
@@ -3376,13 +3490,12 @@ def page_modeler():
             update_deal_model(deal_id, params)
             st.session_state[fit_notice_key] = (
                 f"Forecast draws were automatically back-solved by {(1.0-fit_scale)*100:.2f}% "
-                f"so no projected payment, including the final principal, interest and fees, exceeds "
-                f"the {money(facility_amount)} facility limit. Actual and Investor Ledger draw records were preserved.")
+                f"so the base projected payments fit the {money(facility_amount)} facility limit, excluding separately assessed risk-review fee principal. Actual and Investor Ledger draw records were preserved.")
             st.session_state[reset_count_key] = int(st.session_state[reset_count_key]) + 1
             st.session_state[force_template_key] = False
             st.rerun()
         elif not fit_feasible:
-            st.error(f"The plan cannot satisfy the {money(facility_amount)} facility cap; its largest projected cash due is {money(projected_max_due)} or fixed funding/actual exposure is already above the limit. "
+            st.error(f"The plan cannot satisfy the {money(facility_amount)} base facility cap; its largest projected base cash due (excluding risk-review fee principal) is {money(projected_max_due)} or fixed funding/actual exposure is already above the limit. "
                 "Forecast draws cannot solve this alone because actual draw overrides and Investor Ledger capital calls are fixed records; reconcile those or reduce actual exposure.")
         fit_notice = st.session_state.pop(fit_notice_key, None)
         if fit_notice:
@@ -3398,11 +3511,11 @@ def page_modeler():
         s3.metric("Peak cap headroom" if interest_treatment == "Serviced" else "Capacity left for capitalised interest", money(capacity_left))
         s4.metric("Allocation variance", money(net_total - allocation_total))
         if net_total > float(facility_amount) + 0.01:
-            st.error("Borrower draws plus upfront costs exceed the facility's peak limit.")
+            st.error("Borrower draws plus the establishment fee and other settlement items exceed the facility's peak limit.")
         allocation_issues = plan_summary[plan_summary["Allocation Difference"].abs() > 0.01] if not plan_summary.empty else pd.DataFrame()
         if not allocation_issues.empty:
             issue_dates = ", ".join(value.strftime("%d %b %Y") for value in allocation_issues["Drawdown Date"])
-            st.warning(f"Investor allocations do not reconcile to investor funding required (borrower draw plus upfront costs) on: {issue_dates}. Check the row’s Allocation Source or adjust its investor amounts.")
+            st.warning(f"Investor allocations do not reconcile to investor funding required (borrower draw plus funded settlement items) on: {issue_dates}. Check the row’s Allocation Source or adjust its investor amounts.")
 
         summary_format = {column: "${:,.0f}" for column in plan_summary.columns
                           if column not in ["Drawdown Date", "Status", "Allocation Source"]}
@@ -3502,7 +3615,7 @@ def page_modeler():
         st.subheader("Borrower loan schedule")
         cap_interest_not_charged = float(schedule_df.get("Interest_Cap_Shortfall", pd.Series(dtype=float)).sum())
         if interest_treatment == "Capitalised" and cap_interest_not_charged > 0.01:
-            st.warning(f"The facility limit binds: {money(cap_interest_not_charged)} of gross forecast interest is not charged because it would exceed the cap. The payoff and borrower yield reflect the cap, not the full stated rate.")
+            st.warning(f"The base facility limit binds: {money(cap_interest_not_charged)} of forecast interest is not charged because it would exceed the base cap. Separately assessed risk-review fee principal may still increase the ending balance above the limit.")
         breaches = schedule_df[schedule_df["Covenant_Breach"]]
         if not breaches.empty:
             breach_dates = ", ".join(value.strftime("%d %b %Y") for value in breaches["Payment_Date"])
@@ -3510,21 +3623,25 @@ def page_modeler():
         else:
             st.markdown('<div class="covenant-ok">All projected LVRs are within the selected covenant.</div>', unsafe_allow_html=True)
         if interest_treatment == "Capitalised":
-            st.caption(f"Borrower interest uses simple ACT/365 (stated annual rate × actual days ÷ 365) on the pre-interest period balance, then posts to principal every {capitalisation_interval_text}, with any final stub posted at maturity or payoff. Peak outstanding and the all-in amount due on each date are both capped. Final-period fees are reserved inside the maturity-payment limit; forecast draws are back-solved accordingly.")
+            st.caption(f"Borrower interest uses simple ACT/365 (stated annual rate × actual days ÷ 365) on the pre-interest period balance, then posts to principal every {capitalisation_interval_text}, with any final stub posted at maturity or payoff. The base peak outstanding and amount due are capped; separately assessed risk-review fees are added outside the facility cap and may take the balance above it.")
         else:
             st.caption("Serviced interest shown as due is for the current period and is collected on the Payment Date (month-end); no interest is collected in advance.")
 
-        display_cols = ["Drawdown_Date", "Payment_Date", "Drawdown_Gross", "Upfront_Fees_Deducted",
+        display_cols = ["Drawdown_Date", "Payment_Date", "Drawdown_Gross",
+            "Upfront_Establishment_Funded", "Upfront_Costs_Funded",
             "Investor_Funding", "Drawdown_Net", "Opening_Balance",
             "Balance_After_Draw", "Gross_Interest_Accrued", "Interest_Accrued", "Interest_Cap_Shortfall",
             "Capitalised_Interest", "Balance_After_Capitalisation",
-            "Interest_Due", "Penalty_Interest", "Line_Fee", "Admin_Fee", "Discharge_Fee",
+            "Interest_Due", "Risk_Review_Fee", "Risk_Review_Fee_Balance",
+            "Penalty_Interest", "Line_Fee", "Admin_Fee", "Discharge_Fee",
             "Scheduled_Principal", "Prepayment", "Maturity_Repayment", "Contract_Principal_Due",
             "Actual_Interest", "Actual_Principal", "Actual_Fees", "Total_Due",
             "Arrears", "Principal_Applied", "Ending_Balance", "Property_Value", "LVR_pct", "Covenant_Breach"]
         display = schedule_df[display_cols].rename(columns={
             "Drawdown_Date": "Drawdown Date", "Payment_Date": "Payment Date",
-            "Drawdown_Gross": "Borrower Cash Draw", "Upfront_Fees_Deducted": "Upfront Costs Funded",
+            "Drawdown_Gross": "Borrower Cash Draw",
+            "Upfront_Establishment_Funded": "Establishment Fee Funded (Revenue)",
+            "Upfront_Costs_Funded": "Settlement Costs Funded",
             "Investor_Funding": "Investor Funding", "Drawdown_Net": "Net Drawdown",
             "Opening_Balance": "Opening Balance", "Balance_After_Draw": "Balance After Draw",
             "Gross_Interest_Accrued": "Gross Interest (before cap)",
@@ -3533,6 +3650,8 @@ def page_modeler():
             "Capitalised_Interest": "Capitalised Interest",
             "Balance_After_Capitalisation": "Balance After Capitalisation",
             "Interest_Due": "Current Period Interest Due",
+            "Risk_Review_Fee": "Risk Review Fee Capitalised",
+            "Risk_Review_Fee_Balance": "Outstanding Risk Review Fee Balance",
             "Penalty_Interest": "Penalty Interest", "Line_Fee": "Line Fee", "Admin_Fee": "Admin Fee",
             "Discharge_Fee": "Discharge Fee", "Scheduled_Principal": "Scheduled Principal",
             "Prepayment": "Prepayment", "Maturity_Repayment": "Maturity Repayment",
@@ -3701,17 +3820,17 @@ def page_modeler():
     pnl_display = pd.DataFrame(pnl_rows)
     with tabs[6]:
         st.subheader("Platform economics")
-        economics_note = ("Peak outstanding and every forecast payment—including the all-in maturity amount—are capped at the facility. Earlier serviced-interest payments are separate, so lifetime receipts may exceed the limit."
+        economics_note = ("The base facility and forecast payments are capped; separately assessed capitalised risk-review fees may take the loan balance and final amount due above the facility limit. Earlier serviced-interest payments are separate."
             if interest_treatment == "Serviced" else
-            "Capitalised interest is included in peak outstanding, and the final payment cap includes maturity-date interest and fees. Forecast draws are resized to keep both constraints within the facility.")
-        st.caption("Income, investor interest expense and funded upfront-cost expense are modelled from the current contractual schedule. " + economics_note)
+            "Base peak outstanding and forecast payments are capped. Separately assessed risk-review fees are added to the balance outside that cap, so the balance and final amount due may exceed the facility limit.")
+        st.caption("Establishment and risk-review fees are reported as corporate revenue. Legal and other settlement costs are expenses; the establishment fee remains investor-funded at settlement. " + economics_note)
         st.dataframe(pnl_display, use_container_width=True, hide_index=True)
         c1, c2, c3 = st.columns(3)
         c1.metric("Total income", money(pnl["Total Income"]))
         c2.metric("Investor interest expense", money(pnl["Investor Interest Expense"]))
-        c3.metric("Net revenue after upfront costs", money(pnl["Net Revenue"]))
-        chart_items = ["Borrower Interest Income", "Penalty Interest Income", "Establishment Fee",
-            "Legal Fee", "Risk Review Fee", "Line Fees", "Admin Fees", "Discharge Fee",
+        c3.metric("Net revenue after settlement costs", money(pnl["Net Revenue"]))
+        chart_items = ["Borrower Interest Income", "Penalty Interest Income", "Establishment Fee Revenue",
+            "Risk Review Fee Revenue", "Legal Fee", "Line Fees", "Admin Fees", "Discharge Fee",
             "Other Upfront Fees", "Restructure Fee"]
         chart_df = pd.DataFrame({"Income item": chart_items, "Amount": [pnl[key] for key in chart_items]})
         fig = px.bar(chart_df, x="Income item", y="Amount", color="Income item",
@@ -3723,9 +3842,9 @@ def page_modeler():
     # ── SPV cashflows ───────────────────────────────────────────
     with tabs[7]:
         st.subheader("SPV cashflows by event date")
-        cashflow_cap_note = ("Peak outstanding and the all-in amount due on each forecast payment date are capped at the facility; earlier serviced-interest receipts may make lifetime cash receipts exceed it."
+        cashflow_cap_note = ("Base outstanding and normal forecast payments are capped at the facility; separately assessed risk-review fee principal may push the balance and final due above it. Earlier serviced-interest receipts are separate."
             if interest_treatment == "Serviced" else
-            "Peak outstanding includes borrower draws, funded upfront costs and capitalised interest. The separate all-in payment cap includes the maturity-date fees as well.")
+            "Base peak outstanding includes borrower draws, investor-funded settlement items and capitalised interest. Separately assessed risk-review fees are added outside the facility cap and may increase the final amount due above it.")
         st.caption(cashflow_cap_note + " Investor calls, repayments, distributions and other movements are recorded on their transaction dates; forecast servicing and scheduled principal remain on settlement anniversaries.")
         cashflow_format = {column: "${:,.0f}" for column in cashflow_df.columns if column != "Date"}
         st.dataframe(cashflow_df.style.format(cashflow_format), use_container_width=True, hide_index=True, height=420)
@@ -3750,37 +3869,43 @@ def page_modeler():
         st.subheader("Fees and settlement summary")
         first_draw_rows = schedule_df[schedule_df["Drawdown_Gross"] > 0]
         first_draw = float(first_draw_rows.iloc[0]["Drawdown_Gross"]) if not first_draw_rows.empty else 0.0
-        upfront_funded_at_settlement = (min(fees["upfront_total"], first_draw)
+        settlement_funding_at_settlement = (min(fees["upfront_total"], first_draw)
             if first_draw > 0 else 0.0)
+        establishment_funded_at_settlement = min(fees["establishment"], settlement_funding_at_settlement)
+        settlement_costs_funded_at_settlement = max(0.0,
+            settlement_funding_at_settlement - establishment_funded_at_settlement)
         waterfall = [
             ("Borrower cash draw", first_draw),
-            ("Upfront costs funded at settlement", upfront_funded_at_settlement),
-            ("Investor funding required", first_draw + upfront_funded_at_settlement),
+            ("Establishment fee funded (corporate revenue)", establishment_funded_at_settlement),
+            ("Settlement costs funded", settlement_costs_funded_at_settlement),
+            ("Total investor funding required", first_draw + settlement_funding_at_settlement),
             ("Capacity remaining inside facility cap", max(0.0,
-                facility_amount - first_draw - upfront_funded_at_settlement)),
+                facility_amount - first_draw - settlement_funding_at_settlement)),
         ]
         left, right = st.columns([1, 1.25])
         with left:
             st.markdown("#### Settlement waterfall")
             st.dataframe(pd.DataFrame([{"Item": label, "Amount": money(amount)} for label, amount in waterfall]),
                          use_container_width=True, hide_index=True)
-            st.caption("Upfront costs funded by investors are included in peak outstanding at settlement. Forecast draws are sized so the all-in maturity payment, including due-date interest and fees, does not exceed the facility limit; interim serviced-interest receipts remain separate.")
+            st.caption("The establishment fee remains investor-funded at settlement and is classified as corporate revenue. Legal and other settlement costs remain expenses. Risk-review charges are assessed later and capitalised into the interest-bearing loan balance; they are excluded from forecast fitting and may take it above the facility limit.")
         with right:
             st.markdown("#### Fee summary")
             fee_rows = [
-                {"Fee": "Establishment", "Amount": money(fees["establishment"])},
-                {"Fee": "Legal", "Amount": money(fees["legal_fee"])},
-                {"Fee": "Risk review", "Amount": money(fees["risk_review"])},
-                {"Fee": "Other upfront", "Amount": money(fees["other_upfront"])},
-                {"Fee": "Total upfront costs (funded by investors)", "Amount": money(fees["upfront_total"])},
+                {"Fee": "Establishment fee — corporate revenue (funded at settlement)", "Amount": money(fees["establishment"])},
+                {"Fee": "Legal settlement cost", "Amount": money(fees["legal_fee"])},
+                {"Fee": "Risk review fees (capitalised revenue)", "Amount": money(schedule_df["Risk_Review_Fee"].sum())},
+                {"Fee": "Other settlement costs", "Amount": money(fees["other_upfront"])},
+                {"Fee": "Total settlement costs (excl. establishment)", "Amount": money(fees["upfront_costs_total"])},
+                {"Fee": "Total settlement amounts funded by investors", "Amount": money(fees["upfront_total"])},
                 {"Fee": "Line fee (modelled from actual undrawn balance)", "Amount": money(schedule_df["Line_Fee"].sum())},
                 {"Fee": "Admin fees", "Amount": money(schedule_df["Admin_Fee"].sum())},
                 {"Fee": "Discharge", "Amount": money(fees["discharge"])},
                 {"Fee": "Restructure", "Amount": money(fees["restructure"])},
             ]
             st.dataframe(pd.DataFrame(fee_rows), use_container_width=True, hide_index=True)
-        all_fees = (fees["upfront_total"] + float(schedule_df["Line_Fee"].sum())
-                    + float(schedule_df["Admin_Fee"].sum()) + fees["discharge"] + fees["restructure"])
+        all_fees = (fees["upfront_total"] + float(schedule_df["Risk_Review_Fee"].sum())
+                    + float(schedule_df["Line_Fee"].sum()) + float(schedule_df["Admin_Fee"].sum())
+                    + fees["discharge"] + fees["restructure"])
         st.metric("Total modelled fees", money(all_fees))
 
     # ── Export ──────────────────────────────────────────────────
