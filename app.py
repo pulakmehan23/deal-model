@@ -4103,6 +4103,116 @@ def transaction_balances(transactions_df, as_of=None):
         for investor_id, balance in sorted(balances.items(), key=lambda item: names.get(item[0], ""))])
 
 
+def forecast_investor_draw_transactions(deals_df, actual_transactions=None, selected_deal_id=None):
+    """Build read-only forecast capital-call rows from each saved Deal Workspace plan.
+
+    Forecast rows are excluded on a draw date that already has a recorded capital call,
+    so the combined view treats the recorded call as actual rather than counting both.
+    """
+    actual_transactions = (actual_transactions if actual_transactions is not None
+                           else pd.DataFrame())
+    actual_call_dates = set()
+    if not actual_transactions.empty:
+        actual_calls = actual_transactions[
+            actual_transactions["transaction_type"].astype(str).eq("Capital Call")]
+        for _, row in actual_calls.iterrows():
+            call_date = parse_date(row.get("transaction_date"))
+            if call_date is not None:
+                actual_call_dates.add((int(row["deal_id"]), call_date.isoformat()))
+
+    all_investors = load_investors(active_only=False)
+    investor_ids = {str(row["name"]): int(row["id"])
+                    for _, row in all_investors.iterrows()}
+    forecast_rows = []
+    scoped_deals = deals_df
+    if selected_deal_id is not None:
+        scoped_deals = deals_df[deals_df["id"].astype(int) == int(selected_deal_id)]
+
+    for _, deal in scoped_deals.iterrows():
+        deal_id = int(deal["id"])
+        params = safe_json(deal.get("params_json", "{}"), {})
+        settlement = parse_date(params.get("settlement_date"),
+                                parse_date(deal.get("settlement_date"), date.today()))
+        try:
+            term = max(1, min(120, int(params.get("term_months",
+                infer_term_months(settlement, deal.get("maturity_date"))))))
+        except (TypeError, ValueError):
+            term = max(1, infer_term_months(settlement, deal.get("maturity_date")))
+        raw_plan = safe_json(params.get("drawdown_schedule", {}), {})
+        plan = saved_drawdown_rows(raw_plan, settlement)
+        if not plan:
+            template = build_drawdown_template(settlement, term,
+                float(params.get("facility_amount", deal.get("facility_amount", 0)) or 0),
+                params.get("facility_type", deal.get("facility_type", "Bridging")),
+                int(params.get("construction_months", min(6, term))),
+                params.get("drawdown_profile", "Automatic"),
+                float(params.get("s_curve_steepness", 5.0)))
+            plan = {parse_date(row["Drawdown Date"]).isoformat(): {
+                "gross_draw": float(row["Drawdown Amount"]),
+                "status": "Forecast", "allocation_source": "Standard", "allocations": {}}
+                for _, row in template.iterrows()}
+
+        normalized = []
+        for date_key, raw_item in plan.items():
+            draw_date = parse_date(date_key)
+            item = raw_item if isinstance(raw_item, dict) else {"gross_draw": raw_item}
+            try:
+                gross = max(0.0, float(item.get("gross_draw", item.get("amount", 0.0)) or 0.0))
+            except (TypeError, ValueError):
+                gross = 0.0
+            if draw_date is not None and gross > 0.01:
+                normalized.append((draw_date, item, gross))
+        first_draw_date = min((entry[0] for entry in normalized), default=None)
+        deal_investors = load_deal_investors(deal_id)
+        attached_names = deal_investors["name"].astype(str).tolist() if not deal_investors.empty else []
+        loan_ranking = str(params.get("loan_ranking", "Senior"))
+        upfront_total = max(0.0, float(compute_fees(params)["upfront_total"]))
+
+        for draw_date, item, gross in normalized:
+            key = (deal_id, draw_date.isoformat())
+            if str(item.get("status", "Forecast")) != "Forecast" or key in actual_call_dates:
+                continue
+            source = str(item.get("allocation_source", "Standard"))
+            allocations = item.get("allocations", {}) or {}
+            allocations = allocations if isinstance(allocations, dict) else {}
+            try:
+                allocation_total = sum(max(0.0, float(value or 0.0))
+                                       for value in allocations.values())
+            except (TypeError, ValueError):
+                allocation_total = 0.0
+            if source == "Standard" and allocation_total <= 0.01:
+                funded_upfront = min(upfront_total, gross) if draw_date == first_draw_date else 0.0
+                allocations = default_allocation_amounts(gross + funded_upfront,
+                    loan_ranking, attached_names)
+            elif source == "Investor Ledger":
+                # Ledger-sourced calls are actual movements; do not project them again.
+                continue
+
+            for investor_name, raw_amount in allocations.items():
+                investor_name = str(investor_name)
+                investor_id = investor_ids.get(investor_name)
+                if investor_id is None:
+                    continue
+                try:
+                    amount = max(0.0, float(raw_amount or 0.0))
+                except (TypeError, ValueError):
+                    amount = 0.0
+                if amount <= 0.01:
+                    continue
+                forecast_rows.append({
+                    "id": None, "deal_id": deal_id,
+                    "transaction_date": draw_date.isoformat(),
+                    "transaction_type": "Capital Call", "investor_id": investor_id,
+                    "counterparty_id": None, "amount": amount,
+                    "notes": "Forecast allocation from Deal Workspace drawdown plan",
+                    "source": "Forecast Plan", "deal_name": str(deal.get("deal_name", "")),
+                    "facility_name": str(deal.get("facility_name", "")),
+                    "parent_deal_id": deal.get("parent_deal_id"),
+                    "investor_name": investor_name, "counterparty_name": None,
+                })
+    return pd.DataFrame(forecast_rows)
+
+
 def page_investor_portal():
     st.title("Investor Portal")
     st.caption("Investor Register return rates are global starting defaults; set deal-specific Senior and Mezzanine rates under Deal Assignments. Optional investors are attached only to the tranches where they participate.")
@@ -4356,17 +4466,49 @@ def page_investor_portal():
                             st.success("Investor movement recorded.")
                             st.rerun()
 
-    # Ledger and capital balances derived from actual movement records
+    # Investor activity can be viewed as the posted ledger, forecast calls, or both.
     with investor_tabs[3]:
-        st.subheader("Investor activity and actual capital balances")
-        activity_filter = st.selectbox("Deal filter", ["All deals"] + list(deal_labels.keys()),
-                                       key="investor_activity_filter")
-        if activity_filter == "All deals":
-            transactions = load_investor_transactions()
+        st.subheader("Investor activity and capital balances")
+        c_filter, c_basis = st.columns([1.25, 1])
+        activity_filter = c_filter.selectbox("Deal filter", ["All deals"] + list(deal_labels.keys()),
+            key="investor_activity_filter")
+        activity_basis = c_basis.selectbox("Capital activity basis", [
+            "Forecasted draws", "Actuals", "Forecasted + actual draws"], index=2,
+            key="investor_activity_basis")
+        selected_activity_deal = (None if activity_filter == "All deals"
+                                  else deal_labels[activity_filter])
+        if selected_activity_deal is None:
+            actual_transactions = load_investor_transactions()
         else:
-            transactions = load_investor_transactions(deal_labels[activity_filter])
-        if transactions.empty:
-            st.info("No investor movements recorded yet. Use Record Movement to log calls, repayments, distributions or buyouts.")
+            actual_transactions = load_investor_transactions(selected_activity_deal)
+        forecast_transactions = forecast_investor_draw_transactions(
+            deals, actual_transactions, selected_activity_deal)
+
+        if activity_basis == "Actuals":
+            view_transactions = actual_transactions.copy()
+            st.caption("Showing posted Investor Portal movements, including actual capital calls synced from Actual drawdown rows in Deal Workspace.")
+        elif activity_basis == "Forecasted draws":
+            view_transactions = forecast_transactions.copy()
+            st.caption("Showing open forecast capital calls from the saved Deal Workspace drawdown plan. Draw dates with a recorded actual capital call are treated as actual, not forecast.")
+        else:
+            view_transactions = pd.concat([actual_transactions, forecast_transactions],
+                ignore_index=True, sort=False)
+            st.caption("Showing posted investor movements plus remaining forecast draw calls. A date with a recorded capital call is not also counted as forecast.")
+        if not view_transactions.empty:
+            view_transactions = view_transactions.assign(
+                _sort_date=pd.to_datetime(view_transactions["transaction_date"], errors="coerce"))
+            view_transactions = (view_transactions.sort_values(
+                ["_sort_date", "deal_name", "facility_name", "investor_name"],
+                ascending=[False, True, True, True], kind="stable")
+                .drop(columns="_sort_date"))
+
+        if view_transactions.empty:
+            if activity_basis == "Actuals":
+                st.info("No investor movements recorded yet. Use Record Movement to log calls, repayments, distributions or buyouts.")
+            elif activity_basis == "Forecasted draws":
+                st.info("No open forecast investor calls found. Check the saved drawdown plan and investor allocations in Deal Workspace.")
+            else:
+                st.info("No actual investor movements or open forecast draws found for this filter.")
         else:
             def transaction_from(row):
                 if row["transaction_type"] == "Capital Call":
@@ -4378,27 +4520,35 @@ def page_investor_portal():
                 if row["transaction_type"] == "Capital Call":
                     return "SPV"
                 if row["transaction_type"] == "Buyout":
-                    return row["counterparty_name"]
+                    return row.get("counterparty_name")
                 return row["investor_name"]
             activity = pd.DataFrame({
-                "Date": transactions["transaction_date"],
-                "Deal": transactions["deal_name"],
-                "Tranche": transactions["facility_name"],
-                "Movement": transactions["transaction_type"],
-                "From": transactions.apply(transaction_from, axis=1),
-                "To": transactions.apply(transaction_to, axis=1),
-                "Amount": transactions["amount"],
-                "Source": transactions["source"],
-                "Notes": transactions["notes"],
+                "Date": view_transactions["transaction_date"],
+                "Deal": view_transactions["deal_name"],
+                "Tranche": view_transactions["facility_name"],
+                "Movement": view_transactions["transaction_type"],
+                "From": view_transactions.apply(transaction_from, axis=1),
+                "To": view_transactions.apply(transaction_to, axis=1),
+                "Amount": view_transactions["amount"],
+                "Source": view_transactions["source"],
+                "Notes": view_transactions["notes"],
             })
-            st.dataframe(activity.style.format({"Amount": "${:,.0f}"}), use_container_width=True, hide_index=True)
+            st.dataframe(activity.style.format({"Amount": "${:,.0f}"}),
+                use_container_width=True, hide_index=True)
             st.markdown("#### Principal exposure by investor")
-            balances = transaction_balances(transactions)
+            balances = transaction_balances(view_transactions)
             if balances.empty:
                 st.info("No capital balances to report.")
             else:
-                st.dataframe(balances.style.format({"Outstanding Capital (actual ledger)": "${:,.0f}"}),
-                             use_container_width=True, hide_index=True)
+                balances = balances.rename(columns={
+                    "Outstanding Capital (actual ledger)": "Capital position (selected basis)"})
+                st.dataframe(balances.style.format({
+                    "Capital position (selected basis)": "${:,.0f}"}),
+                    use_container_width=True, hide_index=True)
+                if activity_basis == "Forecasted draws":
+                    st.caption("Forecast-only position: forecast calls are accumulated without projecting future principal repayments or distributions.")
+                elif activity_basis == "Forecasted + actual draws":
+                    st.caption("Combined position is the recorded ledger balance plus open forecast draw calls; no forecast repayments or distributions are included.")
 
 # ═══════════════════════════════════════════════════════════════
 # NAVIGATION
